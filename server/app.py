@@ -101,10 +101,14 @@ def offer():
 
 @app.route("/stream")
 def mjpeg_stream():
-    return Response(
+    resp = Response(
         stream.mjpeg_generator(_resolve_monitor()),
         mimetype=stream.MJPEG_MIMETYPE,
     )
+    # Safari caches multipart responses by URL and replays the stale
+    # stream on revisit, which renders as a blank screen.
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @sock.route("/input")

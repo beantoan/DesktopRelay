@@ -199,7 +199,10 @@ function fetchInfo() {
 function useMjpeg() {
   video.classList.remove("active");
   if (video.srcObject) video.srcObject = null;
-  img.src = "/stream" + monitorQS;
+  // Cache-buster: Safari serves a revisited stream URL from cache (a
+  // stale multipart body), which shows as a blank screen on the second
+  // visit to the same monitor.
+  img.src = `/stream${monitorQS ? monitorQS + "&" : "?"}t=${Date.now()}`;
   img.classList.add("active");
 }
 
@@ -209,10 +212,36 @@ function switchToVideo() {
   img.removeAttribute("src");    // abort the MJPEG download
 }
 
+// If the MJPEG connection itself errors while it's the active view,
+// re-attach after a beat (fresh cache-busted URL). The .active guard
+// keeps switchToVideo's src removal from triggering a retry loop.
+img.addEventListener("error", () => {
+  if (!img.classList.contains("active")) return;
+  setTimeout(() => {
+    if (img.classList.contains("active")) useMjpeg();
+  }, 1000);
+});
+
+// Safari freezes the multipart download while the tab is backgrounded
+// and never resumes it; re-attach the stream when the page comes back.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && img.classList.contains("active")) {
+    useMjpeg();
+  }
+});
+
 async function startWebRTC() {
   const pc = new RTCPeerConnection();
   pc.addTransceiver("video", { direction: "recvonly" });
   pc.ontrack = (e) => { video.srcObject = e.streams[0]; };
+  // If the peer connection dies later (server restart, network change),
+  // drop back to MJPEG so the screen doesn't just freeze.
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+      console.warn("webrtc connection lost, falling back to MJPEG");
+      useMjpeg();
+    }
+  };
 
   await pc.setLocalDescription(await pc.createOffer());
   // The server answers with all candidates at once (no trickle), so
@@ -262,12 +291,23 @@ fetchInfo().then((info) => {
 });
 
 // ---- WebSocket input channel (auto-reconnect) ----
+// Doubles as the recovery signal for the whole page: when the socket
+// drops (server restart, Wi-Fi blip, Safari suspending the tab) the
+// video is almost certainly dead too. The socket keeps retrying every
+// second; once it reconnects after a drop, reload the page so the
+// stream, WebRTC, and geometry all restart fresh. Reload only fires on
+// a *successful* reconnect, so a down server can't cause a reload loop.
 let ws = null;
+let hadDrop = false;
 
 function connect() {
   ws = new WebSocket(`ws://${location.host}/input${monitorQS}`);
-  ws.onopen = () => statusDot.classList.add("connected");
+  ws.onopen = () => {
+    if (hadDrop) { location.reload(); return; }
+    statusDot.classList.add("connected");
+  };
   ws.onclose = () => {
+    hadDrop = true;
     statusDot.classList.remove("connected");
     setTimeout(connect, 1000);
   };

@@ -28,6 +28,9 @@ and over the internet via a VPN or tunnel (see
 - 🖱️ **Pointer rendering** — see the Windows cursor on the remote device
 - 🌐 **Zero-install receiver** — a single static HTML page, vanilla JS;
   runs in Safari, Chrome, Edge, Firefox on any OS
+- 🔄 **Auto-reconnect** — after a server restart, Wi-Fi blip, or the
+  browser backgrounding the tab, the page recovers by itself; no manual
+  refresh needed
 - 🔗 **Works anywhere** — same Wi-Fi by default; from anywhere over the
   internet via VPN/tunnel
 
