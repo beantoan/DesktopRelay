@@ -1,0 +1,74 @@
+﻿# ─── Python ──────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ─── Virtual environment ─────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ─── PyInstaller build artifacts ─────────────────────────
+build/
+dist/
+# Keep the .spec file if you customize it; uncomment to ignore:
+# *.spec
+
+# ─── Secrets / local config ──────────────────────────────
+.env
+.env.*
+*.local
+secrets.*
+# Local-only overrides (commit config.py itself, not local copies)
+config.local.py
+
+# ─── TLS certificates & keys (for internet/remote access) ─
+*.pem
+*.key
+*.crt
+*.cert
+*.p12
+*.pfx
+
+# ─── Logs & runtime junk ─────────────────────────────────
+*.log
+logs/
+tmp/
+*.tmp
+
+# ─── Captured frames / recordings (if you dump any) ──────
+captures/
+*.mjpeg
+
+# ─── Node (only if you use the optional Node/TS sender) ──
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json.bak
+
+# ─── Editors / IDEs ──────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ─── OS files ────────────────────────────────────────────
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+# macOS (in case you ever edit from a Mac)
+.DS_Store
+
+# ─── AI ────────────────────────────────────────────
+.claude/
+CLAUDE.md

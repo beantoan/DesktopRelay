@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>DesktopRelay</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    /* Stop Safari from scrolling/zooming/magnifying on touch. */
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  /* The view container hosts either the MJPEG <img> or the WebRTC
+     <video>; all touch handling is attached here so it works the same
+     for both transports. */
+  #view {
+    position: fixed;
+    inset: 0;
+    touch-action: none;
+  }
+  #screen-img, #screen-video {
+    width: 100%;
+    height: 100%;
+    /* Scale to fit while preserving aspect ratio (letterboxed). Touch
+       mapping below normalizes against the rendered content box. */
+    object-fit: contain;
+    display: none;
+    touch-action: none;
+    -webkit-user-drag: none;
+    -webkit-touch-callout: none;
+    pointer-events: none; /* events land on #view */
+  }
+  #screen-img.active, #screen-video.active { display: block; }
+  /* Input-channel status: green = WebSocket connected, red = not. */
+  #status {
+    position: fixed;
+    top: 6px;
+    left: 6px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #e33;
+    opacity: 0.7;
+    pointer-events: none;
+    z-index: 10;
+  }
+  #status.connected { background: #2c2; }
+  /* On-screen keyboard toggle. */
+  #kb-btn {
+    position: fixed;
+    top: 4px;
+    right: 8px;
+    z-index: 10;
+    font-size: 22px;
+    line-height: 1;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 8px;
+    background: rgba(80, 80, 80, 0.45);
+    color: #fff;
+  }
+  #kb-btn.active { background: rgba(40, 160, 60, 0.6); }
+  /* Focusable but invisible; display:none would make it unfocusable. */
+  #kb-input {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    width: 2px;
+    height: 2px;
+    opacity: 0.01;
+    border: none;
+    padding: 0;
+    font-size: 16px; /* <16px makes iOS zoom onto inputs */
+  }
+  /* Expanding ring confirming a long-press (right-click) fired. */
+  #ring {
+    position: fixed;
+    width: 60px;
+    height: 60px;
+    margin: -30px 0 0 -30px;
+    border: 3px solid #6cf;
+    border-radius: 50%;
+    pointer-events: none;
+    opacity: 0;
+    transform: scale(0.4);
+    z-index: 10;
+  }
+  #ring.fire {
+    animation: ringfire 0.35s ease-out;
+  }
+  @keyframes ringfire {
+    0% { opacity: 0.9; transform: scale(0.4); }
+    100% { opacity: 0; transform: scale(1.1); }
+  }
+</style>
+</head>
+<body>
+  <div id="view">
+    <img id="screen-img" alt="">
+    <video id="screen-video" autoplay muted playsinline></video>
+  </div>
+  <div id="status"></div>
+  <button id="kb-btn" type="button">&#9000;</button>
+  <input id="kb-input" type="text" autocomplete="off" autocorrect="off"
+         autocapitalize="off" spellcheck="false">
+  <div id="ring"></div>
+
+<script>
+"use strict";
+
+const view = document.getElementById("view");
+const img = document.getElementById("screen-img");
+const video = document.getElementById("screen-video");
+const statusDot = document.getElementById("status");
+const kbBtn = document.getElementById("kb-btn");
+const kbInput = document.getElementById("kb-input");
+const ring = document.getElementById("ring");
+
+// ---- Stream geometry + gesture thresholds (from the server) ----
+// Safari does not reliably report naturalWidth/Height for MJPEG
+// streams, which silently breaks touch mapping. Ask the server for the
+// real dimensions instead.
+let streamW = 0, streamH = 0;
+let LONG_PRESS_MS = 500, TAP_MAX_DRIFT_PX = 12, SCROLL_PX_PER_NOTCH = 30;
+
+function fetchInfo() {
+  return fetch("/info").then(r => r.json()).then(info => {
+    streamW = info.width;
+    streamH = info.height;
+    LONG_PRESS_MS = info.longPressMs;
+    TAP_MAX_DRIFT_PX = info.tapMaxDriftPx;
+    SCROLL_PX_PER_NOTCH = info.scrollPxPerNotch;
+    return info;
+  });
+}
+
+// ---- Video transport: WebRTC with MJPEG fallback ----
+// MJPEG shows first in all cases: its first frame arrives in ~100ms,
+// while WebRTC needs seconds (ICE, ffmpeg spawn, first keyframe). Once
+// WebRTC frames are actually decoding we swap over and drop the MJPEG
+// connection, so the user never stares at a black screen.
+function useMjpeg() {
+  video.classList.remove("active");
+  if (video.srcObject) video.srcObject = null;
+  img.src = "/stream";
+  img.classList.add("active");
+}
+
+function switchToVideo() {
+  video.classList.add("active"); // video sits above the img in the DOM
+  img.classList.remove("active");
+  img.removeAttribute("src");    // abort the MJPEG download
+}
+
+async function startWebRTC() {
+  const pc = new RTCPeerConnection();
+  pc.addTransceiver("video", { direction: "recvonly" });
+  pc.ontrack = (e) => { video.srcObject = e.streams[0]; };
+
+  await pc.setLocalDescription(await pc.createOffer());
+  // The server answers with all candidates at once (no trickle), so
+  // wait for our own gathering too; on a LAN this is near-instant.
+  await new Promise((resolve) => {
+    if (pc.iceGatheringState === "complete") return resolve();
+    pc.addEventListener("icegatheringstatechange", () => {
+      if (pc.iceGatheringState === "complete") resolve();
+    });
+    setTimeout(resolve, 2000);
+  });
+
+  const resp = await fetch("/offer", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sdp: pc.localDescription.sdp,
+      type: pc.localDescription.type,
+    }),
+  });
+  if (!resp.ok) throw new Error(`offer rejected (${resp.status})`);
+  await pc.setRemoteDescription(await resp.json());
+
+  // Consider it up only once real frames decode.
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("no video frames")), 8000);
+    video.addEventListener("loadeddata", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
+  switchToVideo();
+  video.play().catch(() => {});
+}
+
+fetchInfo().then((info) => {
+  useMjpeg(); // instant picture while WebRTC (if any) warms up
+  if (info.videoMode === "webrtc") {
+    startWebRTC().catch((err) => {
+      console.warn("webrtc failed, staying on MJPEG:", err);
+    });
+  }
+}).catch(() => {
+  // /info unreachable (server restarting?): show MJPEG, retry info.
+  useMjpeg();
+  setTimeout(() => fetchInfo().catch(() => {}), 2000);
+});
+
+// ---- WebSocket input channel (auto-reconnect) ----
+let ws = null;
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/input`);
+  ws.onopen = () => statusDot.classList.add("connected");
+  ws.onclose = () => {
+    statusDot.classList.remove("connected");
+    setTimeout(connect, 1000);
+  };
+  ws.onerror = () => ws.close();
+}
+connect();
+
+function send(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+// ---- Letterbox-aware coordinate mapping ----
+// object-fit: contain scales the stream to fit the container, centered,
+// with black bars on two sides. Touches must be normalized against the
+// rendered CONTENT rectangle, not the element or viewport, or clicks
+// drift toward the edges.
+function toUV(clientX, clientY, clamp = false) {
+  const box = view.getBoundingClientRect();
+  const natW = streamW || video.videoWidth || img.naturalWidth;
+  const natH = streamH || video.videoHeight || img.naturalHeight;
+  if (!natW || !natH) return null; // geometry unknown yet
+
+  const scale = Math.min(box.width / natW, box.height / natH);
+  const contentW = natW * scale, contentH = natH * scale;
+  const offsetX = box.left + (box.width - contentW) / 2;
+  const offsetY = box.top + (box.height - contentH) / 2;
+
+  let u = (clientX - offsetX) / contentW;
+  let v = (clientY - offsetY) / contentH;
+  if (clamp) {
+    u = Math.min(Math.max(u, 0), 1);
+    v = Math.min(Math.max(v, 0), 1);
+  } else if (u < 0 || u > 1 || v < 0 || v > 1) {
+    return null; // touch on a black bar
+  }
+  return { u, v };
+}
+
+// ---- Gesture state machine ----
+// One finger:  quick stationary touch = left click; movement beyond
+// TAP_MAX_DRIFT_PX = drag (press at the start point, move, release);
+// stationary for LONG_PRESS_MS = right click.
+// Two fingers: scroll wheel; content follows the fingers.
+//
+// Modes: idle -> pending (finger down, undecided) -> tap | drag |
+// longpress | scroll; "dead" swallows leftover fingers after a gesture
+// ends until all are lifted.
+const pointers = new Map(); // pointerId -> {x, y}
+let mode = "idle";
+let primaryId = null;
+let start = null;          // {x, y, uv} of the pending touch
+let longPressTimer = null;
+let lastUV = null;         // last in-bounds uv, for release on a black bar
+let pendingMove = null;
+let moveScheduled = false;
+let scrollBase = null;     // {x, y} midpoint when scroll began
+let scrollSent = { x: 0, y: 0 }; // notches already sent
+
+function clearLongPress() {
+  if (longPressTimer !== null) {
+    clearTimeout(longPressTimer);
+    longPressTimer = null;
+  }
+}
+
+function flushMove() {
+  moveScheduled = false;
+  if (pendingMove) {
+    send(pendingMove);
+    pendingMove = null;
+  }
+}
+
+function midpoint() {
+  let sx = 0, sy = 0;
+  for (const p of pointers.values()) { sx += p.x; sy += p.y; }
+  return { x: sx / pointers.size, y: sy / pointers.size };
+}
+
+function fireRing(x, y) {
+  ring.style.left = `${x}px`;
+  ring.style.top = `${y}px`;
+  ring.classList.remove("fire");
+  void ring.offsetWidth; // restart the CSS animation
+  ring.classList.add("fire");
+}
+
+view.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  view.setPointerCapture(e.pointerId);
+
+  if (mode === "idle" && pointers.size === 1) {
+    const uv = toUV(e.clientX, e.clientY);
+    if (!uv) { pointers.delete(e.pointerId); return; }
+    mode = "pending";
+    primaryId = e.pointerId;
+    start = { x: e.clientX, y: e.clientY, uv };
+    lastUV = uv;
+    longPressTimer = setTimeout(() => {
+      // Still down and stationary -> right-click.
+      longPressTimer = null;
+      mode = "longpress";
+      send({ type: "tap", u: start.uv.u, v: start.uv.v, button: "right" });
+      fireRing(start.x, start.y);
+    }, LONG_PRESS_MS);
+  } else if (mode === "pending" && pointers.size === 2) {
+    // Second finger before the tap resolved -> scroll gesture.
+    clearLongPress();
+    mode = "scroll";
+    scrollBase = midpoint();
+    scrollSent = { x: 0, y: 0 };
+  }
+  // Extra fingers in any other state are tracked but ignored.
+});
+
+view.addEventListener("pointermove", (e) => {
+  e.preventDefault();
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+  if (mode === "pending" && e.pointerId === primaryId) {
+    const drift = Math.hypot(e.clientX - start.x, e.clientY - start.y);
+    if (drift > TAP_MAX_DRIFT_PX) {
+      // It's a drag: press at the start point, then follow.
+      clearLongPress();
+      mode = "drag";
+      send({ type: "down", u: start.uv.u, v: start.uv.v });
+    }
+  }
+
+  if (mode === "drag" && e.pointerId === primaryId) {
+    const uv = toUV(e.clientX, e.clientY);
+    if (!uv) return;
+    lastUV = uv;
+    // Throttled to one per animation frame so fast drags don't flood
+    // the socket.
+    pendingMove = { type: "move", u: uv.u, v: uv.v };
+    if (!moveScheduled) {
+      moveScheduled = true;
+      requestAnimationFrame(flushMove);
+    }
+  } else if (mode === "scroll" && pointers.size >= 2) {
+    const mid = midpoint();
+    // Content follows the fingers: fingers down = wheel up. One wheel
+    // notch per SCROLL_PX_PER_NOTCH px of travel.
+    const totalY = Math.trunc((mid.y - scrollBase.y) / SCROLL_PX_PER_NOTCH);
+    const totalX = Math.trunc((scrollBase.x - mid.x) / SCROLL_PX_PER_NOTCH);
+    const dy = totalY - scrollSent.y;
+    const dx = totalX - scrollSent.x;
+    if (dx !== 0 || dy !== 0) {
+      scrollSent = { x: totalX, y: totalY };
+      const uv = toUV(mid.x, mid.y, true);
+      send({ type: "scroll", u: uv.u, v: uv.v, dx, dy });
+    }
+  }
+});
+
+function endPointer(e) {
+  e.preventDefault();
+  if (!pointers.has(e.pointerId)) return;
+  pointers.delete(e.pointerId);
+
+  if (mode === "pending" && e.pointerId === primaryId) {
+    // Finger lifted before drift or long-press: a plain tap.
+    clearLongPress();
+    send({ type: "tap", u: start.uv.u, v: start.uv.v });
+    mode = "idle";
+  } else if (mode === "drag" && e.pointerId === primaryId) {
+    pendingMove = null;
+    // If the finger lifted over a black bar, release at the last known
+    // in-bounds position so the cursor doesn't jump to a clamped corner.
+    const uv = toUV(e.clientX, e.clientY) || lastUV;
+    if (uv) send({ type: "up", u: uv.u, v: uv.v });
+    mode = "idle";
+  } else if (mode === "longpress" && e.pointerId === primaryId) {
+    mode = "idle"; // right-click already sent when the timer fired
+  } else if (mode === "scroll") {
+    // Scroll ends when either finger lifts; swallow the leftover one.
+    mode = pointers.size > 0 ? "dead" : "idle";
+  } else if (mode === "dead" && pointers.size === 0) {
+    mode = "idle";
+  }
+
+  if (pointers.size === 0) {
+    primaryId = null;
+    start = null;
+    lastUV = null;
+    if (mode !== "idle") mode = "idle";
+  }
+}
+
+view.addEventListener("pointerup", endPointer);
+view.addEventListener("pointercancel", endPointer);
+
+// ---- Keyboard ----
+// The toggle button focuses a barely-visible input so the iPad's
+// on-screen keyboard appears. Key handling is two-layered:
+//   - keydown handles special keys (Enter, Backspace, arrows, hardware
+//     modifiers and shortcuts) and prevents default, which also stops
+//     the corresponding beforeinput from firing.
+//   - beforeinput handles composed/predictive text insertion.
+// The input keeps a one-space sentinel so iOS still emits
+// deleteContentBackward when "empty".
+const SENTINEL = " ";
+
+function armSentinel() {
+  kbInput.value = SENTINEL;
+  kbInput.setSelectionRange(SENTINEL.length, SENTINEL.length);
+}
+
+kbBtn.addEventListener("click", () => {
+  if (document.activeElement === kbInput) {
+    kbInput.blur();
+  } else {
+    armSentinel();
+    kbInput.focus();
+  }
+});
+
+kbInput.addEventListener("focus", () => kbBtn.classList.add("active"));
+kbInput.addEventListener("blur", () => kbBtn.classList.remove("active"));
+
+const KEYDOWN_FORWARD = new Set([
+  "Enter", "Backspace", "Tab", "Escape", "Delete",
+  "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
+  "Home", "End", "PageUp", "PageDown",
+]);
+const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta"]);
+
+kbInput.addEventListener("keydown", (e) => {
+  if (MODIFIERS.has(e.key)) {
+    if (!e.repeat) send({ type: "key", key: e.key, action: "down" });
+    e.preventDefault();
+  } else if (KEYDOWN_FORWARD.has(e.key)) {
+    send({ type: "key", key: e.key });
+    e.preventDefault();
+  } else if ((e.ctrlKey || e.metaKey || e.altKey) && e.key.length === 1) {
+    // Hardware-keyboard shortcut (Ctrl+C etc.): modifiers are already
+    // held down server-side via the modifier down/up messages.
+    send({ type: "key", key: e.key });
+    e.preventDefault();
+  }
+});
+
+kbInput.addEventListener("keyup", (e) => {
+  if (MODIFIERS.has(e.key)) {
+    send({ type: "key", key: e.key, action: "up" });
+    e.preventDefault();
+  }
+});
+
+kbInput.addEventListener("beforeinput", (e) => {
+  e.preventDefault(); // keep the sentinel; nothing is ever really typed
+  switch (e.inputType) {
+    case "insertText":
+    case "insertReplacementText":
+      if (e.data) send({ type: "text", text: e.data });
+      break;
+    case "insertLineBreak":
+    case "insertParagraph":
+      send({ type: "key", key: "Enter" });
+      break;
+    case "deleteContentBackward":
+      send({ type: "key", key: "Backspace" });
+      break;
+  }
+});
+
+// ---- Kill any residual Safari touch gestures (scroll/zoom/magnifier),
+// but leave the keyboard button and input usable.
+for (const t of ["touchstart", "touchmove", "touchend"]) {
+  document.addEventListener(t, (e) => {
+    if (e.target === kbBtn || e.target === kbInput) return;
+    e.preventDefault();
+  }, { passive: false });
+}
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+</script>
+</body>
+</html>
