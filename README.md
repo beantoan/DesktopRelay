@@ -14,6 +14,9 @@ and over the internet via a VPN or tunnel (see
 
 - 🖥️ **True extended display** — Windows sees a real additional monitor
   (via an IddCx virtual display driver)
+- 🪟 **Share any monitor** — defaults to the virtual display, but the
+  in-page picker can switch to any real monitor (or all monitors
+  combined) for remote viewing and control
 - ⚡ **Low-latency WebRTC/H.264 video** — GPU capture with ffmpeg `ddagrab`,
   hardware-decoded in the browser; automatic MJPEG fallback when ffmpeg is
   absent
@@ -101,13 +104,33 @@ Firefox) and drag a window onto the extended display.
 > uses random UDP ports; if video doesn't start, check Python is allowed for
 > UDP.
 
-By default the server captures the **highest-index monitor**, which is
-normally the virtual display. If it picks the wrong one:
+### Choosing which monitor to share
+
+By default the server shares the **highest-index monitor**, which is
+normally the virtual display. Each connected device can switch to a
+different monitor — including your real ones — in two ways:
+
+- **In the page:** tap the 🖥️ button (top right) and pick a monitor from
+  the list. "All monitors" shares the entire combined desktop.
+- **In the URL:** open `http://<windows-ip>:8000/?monitor=2` directly
+  (the startup console lists every monitor with its index; `0` is the
+  combined desktop).
+
+Touch and keyboard input always target the monitor you are viewing.
+
+> **Note:** sharing a real monitor *mirrors* it (you see the same screen
+> in both places), and remote taps move your actual cursor — unlike the
+> virtual display, which is an independent extra screen.
+
+To change the *default* (e.g. if auto-selection picks the wrong one):
 
 ```powershell
 $env:DR_MONITOR_INDEX = "2"
 .venv\Scripts\python.exe -m server.app
 ```
+
+The low-latency WebRTC path is pinned to the default monitor; other
+monitors stream over MJPEG automatically.
 
 ### Controls (touch devices)
 
@@ -118,6 +141,7 @@ $env:DR_MONITOR_INDEX = "2"
 | Long-press (~500 ms, stationary) | Right click (a blue ring confirms it) |
 | Two-finger drag | Scroll wheel (content follows your fingers) |
 | ⌨ button (top right) | Toggle the on-screen keyboard |
+| 🖥️ button (next to ⌨) | Choose which monitor to share |
 
 On devices with a mouse or trackpad (e.g. another laptop), click and drag
 work the same way through the pointer.
@@ -161,7 +185,7 @@ All settings are environment variables (see `server/config.py`):
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DR_MONITOR_INDEX` | auto | mss index of the monitor to capture |
+| `DR_MONITOR_INDEX` | auto | Default monitor to share (mss index; clients can override per-session via the picker or `?monitor=N`) |
 | `DR_HOST` | `0.0.0.0` | Bind address |
 | `DR_PORT` | `8000` | HTTP/WebSocket port |
 | `DR_VIDEO_MODE` | `webrtc` | `webrtc` or `mjpeg` |

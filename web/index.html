@@ -51,11 +51,10 @@
     z-index: 10;
   }
   #status.connected { background: #2c2; }
-  /* On-screen keyboard toggle. */
-  #kb-btn {
+  /* On-screen keyboard toggle + monitor picker. */
+  #kb-btn, #mon-btn {
     position: fixed;
     top: 4px;
-    right: 8px;
     z-index: 10;
     font-size: 22px;
     line-height: 1;
@@ -65,7 +64,32 @@
     background: rgba(80, 80, 80, 0.45);
     color: #fff;
   }
+  #kb-btn { right: 8px; }
+  #mon-btn { right: 58px; }
   #kb-btn.active { background: rgba(40, 160, 60, 0.6); }
+  /* Dropdown listing every monitor the server can share. */
+  #mon-menu {
+    position: fixed;
+    top: 46px;
+    right: 8px;
+    z-index: 11;
+    background: rgba(25, 25, 25, 0.92);
+    border-radius: 10px;
+    padding: 6px;
+    min-width: 240px;
+  }
+  #mon-menu button {
+    display: block;
+    width: 100%;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 6px;
+    background: none;
+    color: #fff;
+    font: 15px/1.3 -apple-system, system-ui, sans-serif;
+    text-align: left;
+  }
+  #mon-menu button.current { background: rgba(40, 160, 60, 0.5); }
   /* Focusable but invisible; display:none would make it unfocusable. */
   #kb-input {
     position: fixed;
@@ -106,6 +130,8 @@
     <video id="screen-video" autoplay muted playsinline></video>
   </div>
   <div id="status"></div>
+  <button id="mon-btn" type="button" title="Choose monitor">&#x1F5A5;&#xFE0F;</button>
+  <div id="mon-menu" hidden></div>
   <button id="kb-btn" type="button">&#9000;</button>
   <input id="kb-input" type="text" autocomplete="off" autocorrect="off"
          autocapitalize="off" spellcheck="false">
@@ -121,6 +147,18 @@ const statusDot = document.getElementById("status");
 const kbBtn = document.getElementById("kb-btn");
 const kbInput = document.getElementById("kb-input");
 const ring = document.getElementById("ring");
+const monBtn = document.getElementById("mon-btn");
+const monMenu = document.getElementById("mon-menu");
+
+// ---- Share target ----
+// Which monitor to view rides on the URL (?monitor=N), so switching is
+// a plain navigation: the reload restarts the stream, WebRTC, and the
+// input channel against the new target. No param = server default
+// (normally the virtual display).
+const urlParams = new URLSearchParams(location.search);
+const monitorQS = urlParams.has("monitor")
+  ? `?monitor=${encodeURIComponent(urlParams.get("monitor"))}`
+  : "";
 
 // ---- Stream geometry + gesture thresholds (from the server) ----
 // Safari does not reliably report naturalWidth/Height for MJPEG
@@ -128,14 +166,27 @@ const ring = document.getElementById("ring");
 // real dimensions instead.
 let streamW = 0, streamH = 0;
 let LONG_PRESS_MS = 500, TAP_MAX_DRIFT_PX = 12, SCROLL_PX_PER_NOTCH = 30;
+let monitorInfo = null; // {monitor, defaultMonitor, monitors: [...]}
 
 function fetchInfo() {
-  return fetch("/info").then(r => r.json()).then(info => {
+  return fetch("/info" + monitorQS).then(r => {
+    if (!r.ok) {
+      // Stale ?monitor= (monitor unplugged, server restarted with a
+      // different layout): drop the override and reload on the default.
+      if (monitorQS) {
+        location.search = "";
+        return new Promise(() => {}); // navigation is underway
+      }
+      throw new Error(`info ${r.status}`);
+    }
+    return r.json();
+  }).then(info => {
     streamW = info.width;
     streamH = info.height;
     LONG_PRESS_MS = info.longPressMs;
     TAP_MAX_DRIFT_PX = info.tapMaxDriftPx;
     SCROLL_PX_PER_NOTCH = info.scrollPxPerNotch;
+    monitorInfo = info;
     return info;
   });
 }
@@ -148,7 +199,7 @@ function fetchInfo() {
 function useMjpeg() {
   video.classList.remove("active");
   if (video.srcObject) video.srcObject = null;
-  img.src = "/stream";
+  img.src = "/stream" + monitorQS;
   img.classList.add("active");
 }
 
@@ -214,7 +265,7 @@ fetchInfo().then((info) => {
 let ws = null;
 
 function connect() {
-  ws = new WebSocket(`ws://${location.host}/input`);
+  ws = new WebSocket(`ws://${location.host}/input${monitorQS}`);
   ws.onopen = () => statusDot.classList.add("connected");
   ws.onclose = () => {
     statusDot.classList.remove("connected");
@@ -229,6 +280,36 @@ function send(msg) {
     ws.send(JSON.stringify(msg));
   }
 }
+
+// ---- Monitor picker ----
+// Lists every monitor the server reported; picking one navigates to
+// ?monitor=N (see "Share target" above).
+function buildMonMenu() {
+  monMenu.innerHTML = "";
+  if (!monitorInfo) return;
+  for (const m of monitorInfo.monitors) {
+    const tags = [];
+    if (m.primary) tags.push("primary");
+    if (m.index === monitorInfo.defaultMonitor) tags.push("default");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = `${m.label} — ${m.width}×${m.height}`
+      + (tags.length ? ` · ${tags.join(", ")}` : "");
+    if (m.index === monitorInfo.monitor) b.classList.add("current");
+    b.addEventListener("click", () => {
+      monMenu.hidden = true;
+      if (m.index !== monitorInfo.monitor) {
+        location.search = `?monitor=${m.index}`;
+      }
+    });
+    monMenu.appendChild(b);
+  }
+}
+
+monBtn.addEventListener("click", () => {
+  if (monMenu.hidden) buildMonMenu();
+  monMenu.hidden = !monMenu.hidden;
+});
 
 // ---- Letterbox-aware coordinate mapping ----
 // object-fit: contain scales the stream to fit the container, centered,
@@ -308,6 +389,7 @@ function fireRing(x, y) {
 
 view.addEventListener("pointerdown", (e) => {
   e.preventDefault();
+  monMenu.hidden = true; // tap on the screen dismisses the picker
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   view.setPointerCapture(e.pointerId);
 
@@ -492,7 +574,10 @@ kbInput.addEventListener("beforeinput", (e) => {
 // but leave the keyboard button and input usable.
 for (const t of ["touchstart", "touchmove", "touchend"]) {
   document.addEventListener(t, (e) => {
-    if (e.target === kbBtn || e.target === kbInput) return;
+    // Leave the buttons, the picker menu, and the input usable:
+    // preventDefault on touchstart would suppress their click events.
+    if (e.target.closest &&
+        e.target.closest("#kb-btn, #kb-input, #mon-btn, #mon-menu")) return;
     e.preventDefault();
   }, { passive: false });
 }
