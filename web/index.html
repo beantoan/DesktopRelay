@@ -51,8 +51,8 @@
     z-index: 10;
   }
   #status.connected { background: #2c2; }
-  /* On-screen keyboard toggle + monitor picker. */
-  #kb-btn, #mon-btn {
+  /* On-screen keyboard toggle + monitor picker + pull-window. */
+  #kb-btn, #mon-btn, #pull-btn {
     position: fixed;
     top: 4px;
     z-index: 10;
@@ -66,6 +66,7 @@
   }
   #kb-btn { right: 8px; }
   #mon-btn { right: 58px; }
+  #pull-btn { right: 108px; }
   #kb-btn.active { background: rgba(40, 160, 60, 0.6); }
   /* Dropdown listing every monitor the server can share. */
   #mon-menu {
@@ -130,6 +131,7 @@
     <video id="screen-video" autoplay muted playsinline></video>
   </div>
   <div id="status"></div>
+  <button id="pull-btn" type="button" title="Pull active window here">&#x2913;</button>
   <button id="mon-btn" type="button" title="Choose monitor">&#x1F5A5;&#xFE0F;</button>
   <div id="mon-menu" hidden></div>
   <button id="kb-btn" type="button">&#9000;</button>
@@ -149,6 +151,7 @@ const kbInput = document.getElementById("kb-input");
 const ring = document.getElementById("ring");
 const monBtn = document.getElementById("mon-btn");
 const monMenu = document.getElementById("mon-menu");
+const pullBtn = document.getElementById("pull-btn");
 
 // ---- Share target ----
 // Which monitor to view rides on the URL (?monitor=N), so switching is
@@ -350,6 +353,12 @@ monBtn.addEventListener("click", () => {
   if (monMenu.hidden) buildMonMenu();
   monMenu.hidden = !monMenu.hidden;
 });
+
+// ---- Pull window ----
+// Windows opens new windows on the app's remembered monitor, not the
+// one being viewed here; this asks the server to move the foreground
+// window onto the shared monitor.
+pullBtn.addEventListener("click", () => send({ type: "pull" }));
 
 // ---- Letterbox-aware coordinate mapping ----
 // object-fit: contain scales the stream to fit the container, centered,
@@ -617,7 +626,7 @@ for (const t of ["touchstart", "touchmove", "touchend"]) {
     // Leave the buttons, the picker menu, and the input usable:
     // preventDefault on touchstart would suppress their click events.
     if (e.target.closest &&
-        e.target.closest("#kb-btn, #kb-input, #mon-btn, #mon-menu")) return;
+        e.target.closest("#kb-btn, #kb-input, #mon-btn, #mon-menu, #pull-btn")) return;
     e.preventDefault();
   }, { passive: false });
 }

@@ -145,6 +145,7 @@ monitors stream over MJPEG automatically.
 | Two-finger drag | Scroll wheel (content follows your fingers) |
 | ⌨ button (top right) | Toggle the on-screen keyboard |
 | 🖥️ button (next to ⌨) | Choose which monitor to share |
+| ⤓ button (next to 🖥️) | Pull the active window onto this monitor |
 
 On devices with a mouse or trackpad (e.g. another laptop), click and drag
 work the same way through the pointer.
@@ -230,9 +231,12 @@ DesktopRelay/
 - **WebRTC captures the wrong monitor** — DXGI output order differs from mss
   order; auto-detection matches by resolution, so if two monitors share a
   resolution set `DR_DDAGRAB_OUTPUT` explicitly.
-- **Apps open on the main screen** — that's Windows placement behavior. Move
-  the app to the virtual display once (Win+Shift+Arrow) and close it there;
-  Windows reopens it there next time.
+- **Apps open on the main screen** — that's Windows placement behavior: new
+  windows appear on the app's remembered monitor (often the primary), no
+  matter which monitor you're viewing. Tap the **⤓ button** to pull the
+  newly opened window onto the shared monitor. Windows also remembers where
+  an app was last closed, so after pulling it once and closing it there, it
+  reopens there next time.
 
 ## Roadmap
 

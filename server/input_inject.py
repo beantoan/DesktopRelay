@@ -21,11 +21,16 @@ monitor's (left, top) offset inside the Windows virtual desktop is the
 """
 
 import ctypes
+from ctypes import wintypes
 
 from pynput.keyboard import Controller as KeyboardController, Key
 from pynput.mouse import Button, Controller as MouseController
 
 _user32 = ctypes.windll.user32
+
+_SWP_NOZORDER = 0x0004
+_SW_RESTORE = 9
+_SW_MAXIMIZE = 3
 
 _BUTTONS = {
     "left": Button.left,
@@ -115,6 +120,34 @@ class InputInjector:
             self.move(float(u), float(v))
         self._mouse.scroll(int(dx), int(dy))
 
+    # ---- window management ----
+
+    def pull_window(self) -> None:
+        """Move the foreground window onto this monitor.
+
+        Windows opens new windows on the app's remembered monitor (often
+        the primary), regardless of which monitor is being viewed
+        remotely — there's no way to influence that from outside the
+        app. So instead we yank the window over after the fact,
+        preserving its maximized state and clamping it to fit."""
+        hwnd = _user32.GetForegroundWindow()
+        if not hwnd or hwnd == _user32.GetShellWindow():
+            return  # nothing focused, or it's the desktop itself
+        was_zoomed = bool(_user32.IsZoomed(hwnd))
+        if was_zoomed:
+            # A maximized window ignores SetWindowPos; restore first,
+            # then re-maximize on the new monitor.
+            _user32.ShowWindow(hwnd, _SW_RESTORE)
+        rect = wintypes.RECT()
+        _user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        w = min(rect.right - rect.left, self._width)
+        h = min(rect.bottom - rect.top, self._height)
+        x = self._left + (self._width - w) // 2
+        y = self._top + (self._height - h) // 2
+        _user32.SetWindowPos(hwnd, 0, x, y, w, h, _SWP_NOZORDER)
+        if was_zoomed:
+            _user32.ShowWindow(hwnd, _SW_MAXIMIZE)
+
     # ---- keyboard ----
 
     def key(self, name: str, action: str = "press") -> None:
@@ -146,6 +179,9 @@ class InputInjector:
             return
         if kind == "text":
             self.text(str(msg.get("text", "")))
+            return
+        if kind == "pull":
+            self.pull_window()
             return
 
         u, v = float(msg.get("u", 0)), float(msg.get("v", 0))
