@@ -10,7 +10,10 @@ client runs in its own Flask thread) must create its own mss instance —
 hence grab_frames() constructs one locally instead of sharing a global.
 """
 
+import time
+
 import mss
+from mss.exception import ScreenShotError
 
 from . import config
 
@@ -58,8 +61,31 @@ def grab_frames(monitor_index: int):
     """Yield raw mss screenshots of the given monitor, forever.
 
     Creates its own mss instance (thread safety, see module docstring).
+
+    BitBlt fails whenever the desktop is temporarily uncapturable — the
+    lock screen / secure desktop (Win+L, UAC), a display-mode change, or
+    a session switch. Instead of letting that kill the stream, rebuild
+    the mss handle and retry until capture works again; the browser just
+    keeps showing the last frame and resumes when the desktop is back.
     """
-    with mss.mss() as sct:
-        monitor = sct.monitors[monitor_index]
-        while True:
-            yield sct.grab(monitor)
+    warned = False
+    while True:
+        try:
+            with mss.mss() as sct:
+                monitor = sct.monitors[monitor_index]
+                while True:
+                    shot = sct.grab(monitor)
+                    if warned:
+                        print(f"capture: monitor {monitor_index} recovered")
+                        warned = False
+                    yield shot
+        except (ScreenShotError, KeyError, IndexError):
+            # KeyError/IndexError: display reconfiguration can renumber
+            # or remove monitors while we're streaming.
+            if not warned:
+                print(
+                    f"capture: monitor {monitor_index} unavailable "
+                    "(lock screen or display change?) - retrying every 1s"
+                )
+                warned = True
+            time.sleep(1.0)
