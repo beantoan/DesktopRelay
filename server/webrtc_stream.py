@@ -29,21 +29,35 @@ import re
 import shutil
 import subprocess
 import threading
+from fractions import Fraction
 from pathlib import Path
 
 import av
 import numpy as np
 from aiortc import RTCPeerConnection, RTCSessionDescription
-from aiortc.mediastreams import MediaStreamError, VideoStreamTrack
+from aiortc.mediastreams import AudioStreamTrack, MediaStreamError, VideoStreamTrack
 from aiortc.rtcrtpsender import RTCRtpSender
 
 from . import config
+try:
+    from .audio_capture import (
+        CHANNELS,
+        FRAME_SAMPLES,
+        SAMPLE_RATE,
+        LoopbackStream,
+        find_output_device,
+    )
+    _AUDIO_MODULE_OK = True
+except ImportError as _audio_import_err:
+    _AUDIO_MODULE_OK = False
+    print(f"audio: module import failed: {_audio_import_err}")
 
 _loop: asyncio.AbstractEventLoop | None = None
 _pcs: set = set()
 _monitor: dict | None = None
 _ffmpeg: str | None = None
 _output_idx: int | None = None
+_loopback: LoopbackStream | None = None  # shared across all peer connections
 
 
 def _find_ffmpeg() -> str | None:
@@ -169,17 +183,66 @@ class DdagrabTrack(VideoStreamTrack):
             self._proc.kill()
 
 
+class LoopbackAudioTrack(AudioStreamTrack):
+    """Audio track that reads from the shared WASAPI loopback stream."""
+
+    kind = "audio"
+
+    def __init__(self, loopback: LoopbackStream):
+        super().__init__()
+        self._loopback = loopback
+        self._queue = loopback.subscribe()
+        self._pts = 0
+
+    async def recv(self) -> av.AudioFrame:
+        loop = asyncio.get_event_loop()
+        while True:
+            try:
+                data = await loop.run_in_executor(
+                    None, lambda: self._queue.get(timeout=1.0)
+                )
+                break
+            except Exception:
+                if self._loopback.stopped:
+                    raise MediaStreamError("audio capture ended")
+
+        if data is None:
+            raise MediaStreamError("audio capture ended")
+
+        # data: float32 interleaved (FRAME_SAMPLES, CHANNELS)
+        # av expects fltp (float32 planar): one plane per channel.
+        frame = av.AudioFrame(format="fltp", layout="stereo", samples=FRAME_SAMPLES)
+        frame.sample_rate = SAMPLE_RATE
+        frame.pts = self._pts
+        frame.time_base = Fraction(1, SAMPLE_RATE)
+        self._pts += FRAME_SAMPLES
+        frame.planes[0].update(np.ascontiguousarray(data[:, 0]).tobytes())
+        frame.planes[1].update(np.ascontiguousarray(data[:, 1]).tobytes())
+        return frame
+
+    def stop(self) -> None:
+        super().stop()
+        self._loopback.unsubscribe(self._queue)
+
+
 async def _offer(sdp: str, type_: str) -> dict:
     pc = RTCPeerConnection()
     _pcs.add(pc)
-    track = DdagrabTrack(_ffmpeg, _output_idx, _monitor["width"], _monitor["height"])
-    pc.addTrack(track)
+    video_track = DdagrabTrack(_ffmpeg, _output_idx, _monitor["width"], _monitor["height"])
+    pc.addTrack(video_track)
+
+    audio_track: LoopbackAudioTrack | None = None
+    if config.AUDIO and _loopback is not None:
+        audio_track = LoopbackAudioTrack(_loopback)
+        pc.addTrack(audio_track)
 
     @pc.on("connectionstatechange")
     async def on_state():
         print(f"webrtc: connection {pc.connectionState}")
         if pc.connectionState in ("failed", "closed"):
-            track.stop()
+            video_track.stop()
+            if audio_track:
+                audio_track.stop()
             await pc.close()
             _pcs.discard(pc)
 
@@ -196,7 +259,11 @@ async def _offer(sdp: str, type_: str) -> dict:
     # aiortc finishes ICE gathering inside setLocalDescription, so the
     # returned SDP already carries all host candidates (no trickle).
     await pc.setLocalDescription(answer)
-    return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+    return {
+        "sdp": pc.localDescription.sdp,
+        "type": pc.localDescription.type,
+        "audio": audio_track is not None,
+    }
 
 
 def handle_offer(sdp: str, type_: str) -> dict:
@@ -209,7 +276,7 @@ def handle_offer(sdp: str, type_: str) -> dict:
 def init(monitor: dict) -> bool:
     """Resolve ffmpeg + ddagrab output and start the event loop thread.
     Returns False (caller falls back to MJPEG) if anything is missing."""
-    global _loop, _monitor, _ffmpeg, _output_idx
+    global _loop, _monitor, _ffmpeg, _output_idx, _loopback
 
     _monitor = monitor
     _ffmpeg = config.FFMPEG or _find_ffmpeg()
@@ -224,6 +291,23 @@ def init(monitor: dict) -> bool:
         if _output_idx is None:
             return False
     print(f"webrtc: capturing ddagrab output {_output_idx}")
+
+    if config.AUDIO:
+        if not _AUDIO_MODULE_OK:
+            print("audio: skipped (import failed, see above)")
+        else:
+            result = find_output_device()
+            if result:
+                dev_idx, dev_name = result
+                try:
+                    _loopback = LoopbackStream(dev_idx)
+                    _loopback.start()
+                    print(f"audio: loopback stream started from '{dev_name}'")
+                except Exception as exc:
+                    print(f"audio: failed to open loopback stream: {exc}")
+                    _loopback = None
+    else:
+        print("audio: disabled (set DR_AUDIO=1 to enable)")
 
     _loop = asyncio.new_event_loop()
     threading.Thread(target=_loop.run_forever, daemon=True, name="webrtc-loop").start()

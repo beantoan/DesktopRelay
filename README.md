@@ -17,6 +17,9 @@ and over the internet via a VPN or tunnel (see
 - 🪟 **Share any monitor** — defaults to the virtual display, but the
   in-page picker can switch to any real monitor (or all monitors
   combined) for remote viewing and control
+- 🔊 **System audio streaming** — whatever the PC plays is streamed
+  alongside the video over WebRTC (Opus codec); start muted, tap 🔇 to
+  unmute; disabled when falling back to MJPEG
 - ⚡ **Low-latency WebRTC/H.264 video** — GPU capture with ffmpeg `ddagrab`,
   hardware-decoded in the browser; automatic MJPEG fallback when ffmpeg is
   absent
@@ -61,6 +64,9 @@ exactly where you tap.
   — see installation below
 - ffmpeg (optional, enables the low-latency WebRTC path):
   `winget install Gyan.FFmpeg`
+- `sounddevice` Python package — installed automatically via
+  `requirements.txt`; audio requires a WASAPI output device (all
+  Windows 10/11 machines with speakers/headphones qualify)
 - Any device with a modern browser (Safari, Chrome, Edge, Firefox) —
   on the same network, or connected via VPN/tunnel for internet access
 
@@ -146,6 +152,7 @@ monitors stream over MJPEG automatically.
 | ⌨ button (top right) | Toggle the on-screen keyboard |
 | 🖥️ button (next to ⌨) | Choose which monitor to share |
 | ⤓ button (next to 🖥️) | Pull the active window onto this monitor |
+| 🔇 button (next to ⤓) | Unmute / mute system audio (WebRTC only) |
 
 On devices with a mouse or trackpad (e.g. another laptop), click and drag
 work the same way through the pointer.
@@ -193,6 +200,7 @@ All settings are environment variables (see `server/config.py`):
 | `DR_HOST` | `0.0.0.0` | Bind address |
 | `DR_PORT` | `8000` | HTTP/WebSocket port |
 | `DR_VIDEO_MODE` | `webrtc` | `webrtc` or `mjpeg` |
+| `DR_AUDIO` | `1` | Stream system audio alongside WebRTC video (`0` to disable) |
 | `DR_FPS` | `30` | Capture frame rate |
 | `DR_JPEG_QUALITY` | `70` | MJPEG quality (1–100) |
 | `DR_SHOW_CURSOR` | `1` | Draw the pointer into the MJPEG stream |

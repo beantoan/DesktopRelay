@@ -69,6 +69,8 @@ def info():
             {
                 "index": i,
                 "label": "All monitors" if i == 0 else f"Monitor {i}",
+                "left": mon["left"],
+                "top": mon["top"],
                 "width": mon["width"],
                 "height": mon["height"],
                 "primary": i == 1,  # mss convention: monitors[1] is primary
@@ -80,6 +82,22 @@ def info():
         # The WebRTC pipeline captures one fixed monitor; any other
         # share target rides the MJPEG path.
         "videoMode": _video_mode if idx == _webrtc_monitor else "mjpeg",
+        # audioEnabled: loopback is running and this monitor uses WebRTC.
+        # Audio only flows over WebRTC; MJPEG monitors get no audio.
+        "audioEnabled": (
+            _video_mode == "webrtc"
+            and webrtc_stream._loopback is not None
+            and (idx == _webrtc_monitor or _webrtc_monitor is None)
+        ),
+        # Diagnostic: tells you exactly which condition failed.
+        "audioStatus": (
+            "ok" if (
+                _video_mode == "webrtc"
+                and webrtc_stream._loopback is not None
+            )
+            else "no_loopback" if _video_mode == "webrtc"
+            else "mjpeg_mode"
+        ),
         "longPressMs": config.LONG_PRESS_MS,
         "tapMaxDriftPx": config.TAP_MAX_DRIFT_PX,
         "scrollPxPerNotch": config.SCROLL_PX_PER_NOTCH,

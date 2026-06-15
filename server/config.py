@@ -41,6 +41,11 @@ FFMPEG = os.environ.get("DR_FFMPEG") or None
 _env_ddagrab = os.environ.get("DR_DDAGRAB_OUTPUT")
 DDAGRAB_OUTPUT: int | None = int(_env_ddagrab) if _env_ddagrab else None
 
+# Stream system audio to the browser alongside the WebRTC video.
+# Requires a WASAPI output device (Windows Vista+, sounddevice >= 0.4.5).
+# The browser starts muted; the viewer unmutes with the 🔊 button.
+AUDIO = os.environ.get("DR_AUDIO", "1").lower() not in ("0", "false")
+
 # Gesture thresholds (served to the client via /info).
 # Stationary touch longer than this -> right-click.
 LONG_PRESS_MS = int(os.environ.get("DR_LONG_PRESS_MS", "500"))
