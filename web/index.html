@@ -35,6 +35,8 @@
     -webkit-user-drag: none;
     -webkit-touch-callout: none;
     pointer-events: none; /* events land on #view */
+    transform-origin: center center;
+    will-change: transform;
   }
   #screen-img.active, #screen-video.active { display: block; }
   /* Input-channel status: green = WebSocket connected, red = not. */
@@ -450,16 +452,51 @@ audioBtn.addEventListener("click", () => {
 // window onto the shared monitor.
 pullBtn.addEventListener("click", () => send({ type: "pull" }));
 
+// ---- Zoom state ----
+let zoomScale = 1.0;
+let zoomPanX = 0, zoomPanY = 0;
+
+function applyZoom() {
+  const el = img.classList.contains("active") ? img : video;
+  el.style.transform = (zoomScale === 1.0 && zoomPanX === 0 && zoomPanY === 0)
+    ? ""
+    : `translate(${zoomPanX}px,${zoomPanY}px) scale(${zoomScale})`;
+}
+
+function clampPan() {
+  // Keep scaled content inside the viewport; max pan = half the extra size.
+  const box = view.getBoundingClientRect();
+  const mx = box.width  * (zoomScale - 1) / 2;
+  const my = box.height * (zoomScale - 1) / 2;
+  zoomPanX = Math.max(-mx, Math.min(mx, zoomPanX));
+  zoomPanY = Math.max(-my, Math.min(my, zoomPanY));
+}
+
+function resetZoom() {
+  zoomScale = 1.0; zoomPanX = 0; zoomPanY = 0;
+  applyZoom();
+}
+
 // ---- Letterbox-aware coordinate mapping ----
 // object-fit: contain scales the stream to fit the container, centered,
 // with black bars on two sides. Touches must be normalized against the
 // rendered CONTENT rectangle, not the element or viewport, or clicks
 // drift toward the edges.
+// When zoomed, un-apply the zoom transform first so Windows receives
+// coordinates in the original (unzoomed) stream space.
 function toUV(clientX, clientY, clamp = false) {
   const box = view.getBoundingClientRect();
   const natW = streamW || video.videoWidth || img.naturalWidth;
   const natH = streamH || video.videoHeight || img.naturalHeight;
   if (!natW || !natH) return null; // geometry unknown yet
+
+  // Un-apply zoom: the element scales around the view's center.
+  if (zoomScale !== 1.0 || zoomPanX !== 0 || zoomPanY !== 0) {
+    const cx = box.left + box.width  / 2;
+    const cy = box.top  + box.height / 2;
+    clientX = (clientX - zoomPanX - cx) / zoomScale + cx;
+    clientY = (clientY - zoomPanY - cy) / zoomScale + cy;
+  }
 
   const scale = Math.min(box.width / natW, box.height / natH);
   const contentW = natW * scale, contentH = natH * scale;
@@ -478,14 +515,14 @@ function toUV(clientX, clientY, clamp = false) {
 }
 
 // ---- Gesture state machine ----
-// One finger:  quick stationary touch = left click; movement beyond
-// TAP_MAX_DRIFT_PX = drag (press at the start point, move, release);
-// stationary for LONG_PRESS_MS = right click.
-// Two fingers: scroll wheel; content follows the fingers.
+// 1-finger: tap | drag | long-press (right-click).
+// 1-finger drag while zoomed: pans the view instead of dragging Windows.
+// 2-finger pinch (distance changes): zoom in/out (1×–8×), centered on
+//   the pinch midpoint; pan follows the midpoint simultaneously.
+// 2-finger drag (distance stable, not zoomed): scroll wheel to Windows.
+// Double-tap: reset zoom.
 //
-// Modes: idle -> pending (finger down, undecided) -> tap | drag |
-// longpress | scroll; "dead" swallows leftover fingers after a gesture
-// ends until all are lifted.
+// Modes: idle → pending → tap|drag|longpress; twofinger; dead.
 const pointers = new Map(); // pointerId -> {x, y}
 let mode = "idle";
 let primaryId = null;
@@ -494,8 +531,15 @@ let longPressTimer = null;
 let lastUV = null;         // last in-bounds uv, for release on a black bar
 let pendingMove = null;
 let moveScheduled = false;
-let scrollBase = null;     // {x, y} midpoint when scroll began
-let scrollSent = { x: 0, y: 0 }; // notches already sent
+let scrollBase = null;     // {x, y} midpoint when scroll began (no-zoom case)
+let scrollSent = { x: 0, y: 0 };
+let tfPrevDist = 0;        // two-finger: previous frame inter-finger distance
+let tfStartDist = 0;       // two-finger: distance when gesture started
+let tfPrevMid  = null;     // two-finger: previous frame midpoint
+let tfPinching = false;    // committed to zoom (crossed threshold)
+// Double-tap detection.
+let lastTapTime = 0;
+let lastTapPos  = null;
 
 function clearLongPress() {
   if (longPressTimer !== null) {
@@ -537,7 +581,8 @@ view.addEventListener("pointerdown", (e) => {
     if (!uv) { pointers.delete(e.pointerId); return; }
     mode = "pending";
     primaryId = e.pointerId;
-    start = { x: e.clientX, y: e.clientY, uv };
+    // panX/Y captured so 1-finger pan mode can compute delta from start.
+    start = { x: e.clientX, y: e.clientY, uv, panX: zoomPanX, panY: zoomPanY };
     lastUV = uv;
     longPressTimer = setTimeout(() => {
       // Still down and stationary -> right-click.
@@ -547,10 +592,13 @@ view.addEventListener("pointerdown", (e) => {
       fireRing(start.x, start.y);
     }, LONG_PRESS_MS);
   } else if (mode === "pending" && pointers.size === 2) {
-    // Second finger before the tap resolved -> scroll gesture.
     clearLongPress();
-    mode = "scroll";
-    scrollBase = midpoint();
+    mode = "twofinger";
+    const pts = [...pointers.values()];
+    tfPrevDist = tfStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    tfPrevMid  = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+    tfPinching = zoomScale > 1.0; // already zoomed → treat all movement as pinch
+    scrollBase = { ...tfPrevMid };
     scrollSent = { x: 0, y: 0 };
   }
   // Extra fingers in any other state are tracked but ignored.
@@ -564,10 +612,14 @@ view.addEventListener("pointermove", (e) => {
   if (mode === "pending" && e.pointerId === primaryId) {
     const drift = Math.hypot(e.clientX - start.x, e.clientY - start.y);
     if (drift > TAP_MAX_DRIFT_PX) {
-      // It's a drag: press at the start point, then follow.
       clearLongPress();
-      mode = "drag";
-      send({ type: "down", u: start.uv.u, v: start.uv.v });
+      if (zoomScale > 1.0) {
+        // Zoomed: drag pans the view, don't send to Windows.
+        mode = "pan";
+      } else {
+        mode = "drag";
+        send({ type: "down", u: start.uv.u, v: start.uv.v });
+      }
     }
   }
 
@@ -582,19 +634,50 @@ view.addEventListener("pointermove", (e) => {
       moveScheduled = true;
       requestAnimationFrame(flushMove);
     }
-  } else if (mode === "scroll" && pointers.size >= 2) {
-    const mid = midpoint();
-    // Content follows the fingers: fingers down = wheel up. One wheel
-    // notch per SCROLL_PX_PER_NOTCH px of travel.
-    const totalY = Math.trunc((mid.y - scrollBase.y) / SCROLL_PX_PER_NOTCH);
-    const totalX = Math.trunc((scrollBase.x - mid.x) / SCROLL_PX_PER_NOTCH);
-    const dy = totalY - scrollSent.y;
-    const dx = totalX - scrollSent.x;
-    if (dx !== 0 || dy !== 0) {
-      scrollSent = { x: totalX, y: totalY };
-      const uv = toUV(mid.x, mid.y, true);
-      send({ type: "scroll", u: uv.u, v: uv.v, dx, dy });
+  } else if (mode === "pan" && e.pointerId === primaryId) {
+    // 1-finger pan while zoomed: move the view, don't send to Windows.
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    zoomPanX = start.panX + dx;
+    zoomPanY = start.panY + dy;
+    clampPan();
+    applyZoom();
+  } else if (mode === "twofinger" && pointers.size >= 2) {
+    const pts = [...pointers.values()];
+    const currDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    const currMid  = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+
+    // Commit to pinch only after fingers spread/close by 15 px from start.
+    // This prevents tiny wobble during a 2-finger drag from triggering zoom.
+    if (!tfPinching && Math.abs(currDist - tfStartDist) > 15) tfPinching = true;
+
+    if (tfPinching) {
+      const newZoom = Math.max(1.0, Math.min(8.0, zoomScale * currDist / tfPrevDist));
+      const box = view.getBoundingClientRect();
+      const cx = box.left + box.width  / 2;
+      const cy = box.top  + box.height / 2;
+      const ratio = newZoom / zoomScale;
+      // Keep the pinch midpoint fixed on the content while zooming.
+      zoomPanX = currMid.x - cx - (tfPrevMid.x - zoomPanX - cx) * ratio;
+      zoomPanY = currMid.y - cy - (tfPrevMid.y - zoomPanY - cy) * ratio;
+      zoomScale = newZoom;
+      clampPan();
+      applyZoom();
+    } else {
+      // Not zoomed and no pinch: scroll Windows desktop.
+      const totalY = Math.trunc((currMid.y - scrollBase.y) / SCROLL_PX_PER_NOTCH);
+      const totalX = Math.trunc((scrollBase.x - currMid.x) / SCROLL_PX_PER_NOTCH);
+      const dy = totalY - scrollSent.y;
+      const dx = totalX - scrollSent.x;
+      if (dx !== 0 || dy !== 0) {
+        scrollSent = { x: totalX, y: totalY };
+        const uv = toUV(currMid.x, currMid.y, true);
+        send({ type: "scroll", u: uv.u, v: uv.v, dx, dy });
+      }
     }
+
+    tfPrevDist = currDist;
+    tfPrevMid  = currMid;
   }
 });
 
@@ -606,7 +689,18 @@ function endPointer(e) {
   if (mode === "pending" && e.pointerId === primaryId) {
     // Finger lifted before drift or long-press: a plain tap.
     clearLongPress();
-    send({ type: "tap", u: start.uv.u, v: start.uv.v });
+    const now = Date.now();
+    const isDoubleTap = lastTapPos
+      && now - lastTapTime < 300
+      && Math.hypot(e.clientX - lastTapPos.x, e.clientY - lastTapPos.y) < 40;
+    if (isDoubleTap) {
+      resetZoom();
+      lastTapTime = 0; lastTapPos = null;
+    } else {
+      send({ type: "tap", u: start.uv.u, v: start.uv.v });
+      lastTapTime = now;
+      lastTapPos = { x: e.clientX, y: e.clientY };
+    }
     mode = "idle";
   } else if (mode === "drag" && e.pointerId === primaryId) {
     pendingMove = null;
@@ -615,10 +709,12 @@ function endPointer(e) {
     const uv = toUV(e.clientX, e.clientY) || lastUV;
     if (uv) send({ type: "up", u: uv.u, v: uv.v });
     mode = "idle";
+  } else if (mode === "pan" && e.pointerId === primaryId) {
+    mode = "idle"; // pan ended; view stays at new position
   } else if (mode === "longpress" && e.pointerId === primaryId) {
     mode = "idle"; // right-click already sent when the timer fired
-  } else if (mode === "scroll") {
-    // Scroll ends when either finger lifts; swallow the leftover one.
+  } else if (mode === "twofinger") {
+    // Either finger lifting ends the two-finger gesture; swallow leftovers.
     mode = pointers.size > 0 ? "dead" : "idle";
   } else if (mode === "dead" && pointers.size === 0) {
     mode = "idle";
